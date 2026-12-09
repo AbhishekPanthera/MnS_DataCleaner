@@ -162,7 +162,7 @@
         /* ── Format Selector ── */
         .format-grid {
             display: grid;
-            grid-template-columns: repeat(3, 1fr);
+            grid-template-columns: repeat(4, 1fr);
             gap: 12px;
         }
         .format-card {
@@ -315,6 +315,14 @@
                     <div class="format-emoji">📋</div>
                     <div class="format-name">Roster</div>
                     <div class="format-sub">Grouped by trip</div>
+                </div>
+            </label>
+            <label class="format-card">
+                <input type="radio" name="exportType" value="booking">
+                <div class="format-inner">
+                    <div class="format-emoji">📄</div>
+                    <div class="format-name">Booking CSV</div>
+                    <div class="format-sub">Booking import format</div>
                 </div>
             </label>
         </div>
@@ -504,6 +512,60 @@
         return `${datePart} ${timePart}`;
     }
 
+    function formatBookingDutyTime(tripDate, shiftTime, offsetHours) {
+        if (!tripDate || !shiftTime) return "";
+
+        let year, month, day;
+        if (tripDate instanceof Date) {
+            year = tripDate.getFullYear();
+            month = tripDate.getMonth() + 1;
+            day = tripDate.getDate();
+        } else {
+            const dateText = String(tripDate).trim();
+            const dateMatch = dateText.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+            const isoMatch = dateText.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+            if (dateMatch) {
+                day = Number(dateMatch[1]);
+                month = Number(dateMatch[2]);
+                year = Number(dateMatch[3]);
+            } else if (isoMatch) {
+                year = Number(isoMatch[1]);
+                month = Number(isoMatch[2]);
+                day = Number(isoMatch[3]);
+            } else {
+                const parsedDate = new Date(dateText);
+                if (isNaN(parsedDate.getTime())) return "";
+                year = parsedDate.getFullYear();
+                month = parsedDate.getMonth() + 1;
+                day = parsedDate.getDate();
+            }
+        }
+
+        const timeMatch = String(shiftTime).trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?$/i);
+        if (!timeMatch) return "";
+        let hours = Number(timeMatch[1]);
+        const minutes = Number(timeMatch[2]);
+        const meridiem = (timeMatch[3] || "").toUpperCase();
+        if (meridiem) {
+            if (hours < 1 || hours > 12) return "";
+            hours = hours % 12 + (meridiem === "PM" ? 12 : 0);
+        }
+        if (hours > 23 || minutes > 59) return "";
+
+        const baseDate = new Date(Date.UTC(year, month - 1, day));
+        if (baseDate.getUTCFullYear() !== year ||
+            baseDate.getUTCMonth() + 1 !== month ||
+            baseDate.getUTCDate() !== day) return "";
+        const dutyDate = new Date(Date.UTC(year, month - 1, day, hours + offsetHours, minutes));
+
+        const dd = String(dutyDate.getUTCDate()).padStart(2, "0");
+        const mm = String(dutyDate.getUTCMonth() + 1).padStart(2, "0");
+        const yyyy = dutyDate.getUTCFullYear();
+        const hh = String(dutyDate.getUTCHours()).padStart(2, "0");
+        const min = String(dutyDate.getUTCMinutes()).padStart(2, "0");
+        return `${dd}-${mm}-${yyyy} ${hh}:${min}`;
+    }
+
     function formatDateTime(v) {
         if (!v) return "";
         let dt = null;
@@ -637,7 +699,55 @@
         const wb = XLSX.utils.book_new();
         let ws;
 
-        if (type === 'billing') {
+        if (type === 'booking') {
+            log("Formatting: Booking CSV…");
+            const columns = [
+                "booking_group", "Duty Start Time", "Duty End Time", "Passenger Name",
+                "Passenger Gender", "Passenger Phone", "Passenger Employee ID",
+                "Passenger Pickup Address", "Passenger Drop Address",
+                "Vehicle Registration Number", "Escort Required", "SHIFT DATE",
+                "DIRECTION", "Client Generated TRIP ID", "FLIGHT NUMBER", "LANDMARK"
+            ];
+            const bookingGroups = new Map();
+            const bookingRows = data.map((r, index) => {
+                const tripId = String(r.TRIP_ID || "").trim();
+                const groupKey = tripId || `missing-trip-${index}`;
+                if (!bookingGroups.has(groupKey)) {
+                    bookingGroups.set(groupKey, `Trip-${bookingGroups.size + 1}`);
+                }
+                const isDrop = String(r.DIRECTION || "").toUpperCase() === "DROP";
+                const startOffset = isDrop ? 0 : -2;
+                const endOffset = isDrop ? 2 : 0;
+
+                return {
+                    booking_group: bookingGroups.get(groupKey),
+                    "Duty Start Time": formatBookingDutyTime(r.TRIP_DATE, r.SHIFT_TIME, startOffset),
+                    "Duty End Time": formatBookingDutyTime(r.TRIP_DATE, r.SHIFT_TIME, endOffset),
+                    "Passenger Name": r.EMPLOYEE_NAME || "",
+                    "Passenger Gender": r.GENDER || "",
+                    "Passenger Phone": r.PASSENGER_MOBILE || "",
+                    "Passenger Employee ID": String(r.EMPLOYEE_ID || ""),
+                    "Passenger Pickup Address": isDrop ? r.REPORTING_LOCATION : r.ADDRESS,
+                    "Passenger Drop Address": isDrop ? r.ADDRESS : r.REPORTING_LOCATION,
+                    "Vehicle Registration Number": r.VEHICLE_NO || "",
+                    "Escort Required": r.MARSHAL_VAL ? "True" : "False",
+                    "SHIFT DATE": formatShiftDate(r.TRIP_DATE),
+                    "DIRECTION": r.DIRECTION || "",
+                    "Client Generated TRIP ID": tripId,
+                    "FLIGHT NUMBER": r.FLIGHT_NO || "",
+                    "LANDMARK": r.LANDMARK || ""
+                };
+            });
+            ws = XLSX.utils.aoa_to_sheet([
+                columns,
+                ...bookingRows.map(row => columns.map(column => row[column]))
+            ]);
+            XLSX.utils.book_append_sheet(wb, ws, "Booking");
+            log("Downloading file…");
+            XLSX.writeFile(wb, "Cleaned_BOOKING_Data.csv", { bookType: "csv" });
+            log("Done! ✅", "success");
+            return;
+        } else if (type === 'billing') {
             log("Formatting: Billing Database…");
             // Build emp count map per trip
             const empCountMap = {};
